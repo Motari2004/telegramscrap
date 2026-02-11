@@ -8,44 +8,68 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static("public"));
 
-// Configuration - Consider moving these to Render Environment Variables for security
 const apiId = 38074028; 
 const apiHash = "db286568b5fee52eb8543f8ab8825a6f";
-const activeClients = {}; 
 
-// --- LOGIN ROUTES ---
+// This temporary storage is fragile on Render Free Tier
+// If the server restarts between "send-code" and "verify", it wipes.
+let activeClients = {}; 
+
+// Health check for Render's port detector
+app.get("/health", (req, res) => res.status(200).send("OK"));
+
+// --- LOGIN: STEP 1 (Send Code) ---
 app.post("/api/send-code", async (req, res) => {
     try {
         const { phone } = req.body;
-        const client = new TelegramClient(new StringSession(""), apiId, apiHash, { connectionRetries: 5 });
+        const client = new TelegramClient(new StringSession(""), apiId, apiHash, { 
+            connectionRetries: 5 
+        });
         await client.connect();
-        activeClients[phone] = { client };
+        
+        activeClients[phone] = client; // Store client in memory
         await client.sendCode({ apiId, apiHash }, phone);
+        
         res.json({ success: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { 
+        console.error("Code Send Error:", e);
+        res.status(500).json({ error: e.message }); 
+    }
 });
 
+// --- LOGIN: STEP 2 (Verify & Get Session) ---
 app.post("/api/verify", async (req, res) => {
     try {
         const { phone, code, password } = req.body;
-        const { client } = activeClients[phone];
+        const client = activeClients[phone];
+
+        if (!client) {
+            return res.status(400).json({ error: "Session expired. Please request a new code." });
+        }
+
         await client.start({
             phoneNumber: async () => phone,
             phoneCode: async () => code,
             password: async () => password,
             onError: (err) => { throw err; }
         });
+
         const sessionString = client.session.save();
-        delete activeClients[phone];
+        delete activeClients[phone]; // Clean up memory
+        
         res.json({ success: true, session: sessionString });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) { 
+        res.status(500).json({ error: e.message }); 
+    }
 });
 
 // --- SCRAPER LOGIC ---
 app.post("/api/scrape", async (req, res) => {
     try {
         const { session, keywords } = req.body;
-        const client = new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 5 });
+        const client = new TelegramClient(new StringSession(session), apiId, apiHash, { 
+            connectionRetries: 5 
+        });
         await client.connect();
 
         let collected = new Map(); 
@@ -54,9 +78,12 @@ app.post("/api/scrape", async (req, res) => {
         for (let baseKey of keywords) {
             for (let suffix of alphabet) {
                 const query = `${baseKey.trim()} ${suffix}`.trim();
+                
+                // 1. Search chats
                 const searchRes = await client.invoke(new Api.contacts.Search({ q: query, limit: 50 }));
                 await processAndEnrich(client, searchRes.chats, collected);
 
+                // 2. Search messages
                 const msgRes = await client.invoke(new Api.messages.SearchGlobal({
                     q: query,
                     filter: new Api.InputMessagesFilterChatPhotos(),
@@ -65,12 +92,12 @@ app.post("/api/scrape", async (req, res) => {
                     minDate: 0, maxDate: 0
                 }));
                 await processAndEnrich(client, msgRes.chats, collected);
-                await new Promise(r => setTimeout(r, 1500));
+                
+                await new Promise(r => setTimeout(r, 1200)); // Rate limit protection
             }
         }
         res.json(Array.from(collected.values()));
     } catch (e) { 
-        console.error("Scrape Error:", e);
         res.status(500).json({ error: e.message }); 
     }
 });
@@ -86,9 +113,8 @@ async function processAndEnrich(client, chats, map) {
                         title: chat.title, 
                         link, 
                         type: chat.megagroup ? "Group" : "Channel",
-                        members: fullInfo.fullChat.participantsCount || "Public" 
+                        members: fullInfo.fullChat.participantsCount || 0
                     });
-                    await new Promise(r => setTimeout(r, 300));
                 } catch (err) {
                     map.set(link, { title: chat.title, link, type: "Unknown", members: "N/A" });
                 }
@@ -97,18 +123,8 @@ async function processAndEnrich(client, chats, map) {
     }
 }
 
-// --- PORT LOGIC FOR RENDER & LOCAL ---
-// Render automatically provides a PORT env variable (usually 10000).
-// If it doesn't exist (local), it defaults to 3000.
+// --- STARTUP LOGIC ---
 const PORT = process.env.PORT || 3000;
-
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`
-    🚀 Server Running!
-    --------------------------------------
-    Local Access:  http://localhost:${PORT}
-    Network:       0.0.0.0:${PORT}
-    Mode:          ${process.env.PORT ? 'RENDER/PRODUCTION' : 'LOCAL/DEVELOPMENT'}
-    --------------------------------------
-    `);
+    console.log(`Server live on port ${PORT}`);
 });
